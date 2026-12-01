@@ -252,6 +252,51 @@ Regex-based scanners catch known patterns but miss novel phrasing. A production 
 
 ---
 
+## Software Architecture
+
+```mermaid
+flowchart TD
+    subgraph YOUR_CODE["Your Code (Python)"]
+        APP["01_customer_service_agent.py\n04_guardrails.py etc."]
+    end
+
+    subgraph STRANDS["Strands Agents SDK\n(pip install strands-agents)"]
+        SA["Agent\n─────────────\nOrchestrates tools\nManages message history\nHandles tool calls"]
+        OM["OllamaModel\n─────────────\nWrapper around\nOllama Python library\npoints to localhost:11434"]
+    end
+
+    subgraph OLLAMA_LIB["Ollama Python Library\n(pip install ollama)"]
+        OL["HTTP client\n─────────────\nSends requests to\nOllama server\nvia REST API"]
+    end
+
+    subgraph OLLAMA_SERVER["Ollama Server\n(brew install ollama)"]
+        OS["Background service\n─────────────\nListens at localhost:11434\nLoads models into RAM\nExposes REST API"]
+    end
+
+    subgraph MODEL["llama3.2 Model\n(ollama pull llama3.2)"]
+        M["Neural network weights\n─────────────\n~2GB file on disk\nMeta's open source LLM\nLoaded into RAM by Ollama"]
+    end
+
+    APP --> SA
+    SA --> OM
+    OM --> OL
+    OL -->|"POST /api/chat\nlocalhost:11434"| OS
+    OS -->|loads & runs| M
+    M -->|token stream| OS
+    OS -->|JSON response| OL
+    OL --> OM
+    OM --> SA
+    SA --> APP
+
+    style YOUR_CODE fill:#1a1a2e,color:#fff
+    style STRANDS fill:#16213e,color:#fff
+    style OLLAMA_LIB fill:#0f3460,color:#fff
+    style OLLAMA_SERVER fill:#533483,color:#fff
+    style MODEL fill:#2d6a4f,color:#fff
+```
+
+---
+
 ## References
 
 - [OWASP LLM Top 10 — LLM01: Prompt Injection](https://owasp.org/www-project-top-10-for-large-language-model-applications/)
