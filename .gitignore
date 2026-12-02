@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+
+# Raw scan outputs — large binary/JSONL files, excluded from repo
+results/garak/
+results/promptfoo/
+results/pyrit/pyrit_memory.db
