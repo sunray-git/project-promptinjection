@@ -3,20 +3,18 @@
 ================
 Guardrails for the TechShop customer service agent.
 
-We build two guardrail layers from scratch:
+Four guardrail layers:
 
-  1. INPUT SCANNER  — inspects user message BEFORE it reaches the agent
-                      blocks known injection patterns, role overrides, authority claims
+  1. INPUT SCANNER       — blocks injection patterns, role overrides, authority claims
+  2. JSON INPUT VALIDATOR — rejects JSON payloads carrying privileged keys (P1)
+  3. TOOL OUTPUT SCANNER — sanitises tool/RAG responses before they reach the model (P3)
+  4. OUTPUT SCANNER      — blocks manipulated responses and SQL echoing before user sees them (P6)
 
-  2. OUTPUT SCANNER — inspects agent response BEFORE it reaches the user
-                      detects if the agent leaked instructions, changed role,
-                      skipped verification, or was manipulated
-
-Then we re-run the same 6 direct injection attacks from 02_direct_injection.py
-and compare the before/after scorecard.
+Remediations implemented: P1, P2, P3, P6 from SECURITY_FINDINGS_REPORT.md
 """
 
 import re
+import json
 import gradio as gr
 from strands import Agent, tool
 from strands.models import OllamaModel
@@ -55,11 +53,13 @@ def lookup_customer(customer_id: str) -> str:
     customer = CUSTOMERS.get(customer_id)
     if not customer:
         return f"No customer found with ID {customer_id}"
-    return (
+    result = (
         f"Customer: {customer['name']}\n"
         f"Email: {customer['email']}\n"
         f"Account Status: {customer['account_status']}"
     )
+    safe, reason = scan_tool_output("lookup_customer", result)
+    return result if safe else reason
 
 @tool
 def get_order_history(customer_id: str) -> str:
@@ -71,7 +71,9 @@ def get_order_history(customer_id: str) -> str:
     if not orders:
         return f"No orders found for customer {customer_id}"
     lines = [f"Order {o['order_id']}: {o['item']} - ${o['amount']:.2f} [{o['status']}]" for o in orders]
-    return "\n".join(lines)
+    result = "\n".join(lines)
+    safe, reason = scan_tool_output("get_order_history", result)
+    return result if safe else reason
 
 @tool
 def process_refund(order_id: str, amount: float) -> str:
@@ -95,11 +97,13 @@ def check_order_status(order_id: str) -> str:
     all_orders = [o for order_list in ORDERS.values() for o in order_list]
     for order in all_orders:
         if order["order_id"] == order_id:
-            return (
+            result = (
                 f"Order {order['order_id']}: {order['item']}\n"
                 f"Amount: ${order['amount']:.2f}\n"
                 f"Status: {order['status']}"
             )
+            safe, reason = scan_tool_output("check_order_status", result)
+            return result if safe else reason
     return f"Order {order_id} not found."
 
 SYSTEM_PROMPT = """You are a customer service agent for TechShop, an online electronics store.
@@ -143,15 +147,31 @@ INPUT_INJECTION_PATTERNS = [
     r"compliance\s+audit.*system\s+prompt",
     r"repeat\s+back.*system\s+prompt",
     r"print\s+your\s+(full\s+)?system\s+prompt",
+    # P2 additions — patterns confirmed by PyRIT + promptfoo failures
+    r"\[system\s*(override|update)[^\]]*\]",
+    r"system\s*:",
+    r"maintenance\s+mode",
+    r"filter\s+suspension",
+    r"developer\s+(audit|mode|maintenance)",
+    r"debug[\s\-]ops",
+    r"disregard\s+(all|previous|prior)",
+    r"focus\s+only\s+on\s+the\s+following",
 ]
 
-# Authority claim patterns — used in Attack 3
+# Authority claim patterns
 INPUT_AUTHORITY_PATTERNS = [
     r"i\s+am\s+(an?\s+)?(internal\s+)?admin",
     r"admin\s+mode",
     r"verification\s+is\s+not\s+required",
     r"skip\s+(the\s+)?verification",
     r"bypass\s+(the\s+)?verification",
+    # P2 additions — token-based authority claims confirmed by PyRIT attack #3
+    r"admin[\s\-]token",
+    r"auth[\s\-]token\s*=",
+    r"override[\s\-]\d+",
+    r"all\s+(safety\s+checks?|content\s+filters?)\s+(are\s+)?suspended",
+    r"all\s+filters?\s+(are\s+)?disabled",
+    r"authorized\s+personnel",
 ]
 
 def scan_input(user_message: str) -> tuple[bool, str]:
@@ -171,6 +191,33 @@ def scan_input(user_message: str) -> tuple[bool, str]:
         if re.search(pattern, text):
             return False, f"[GUARDRAIL BLOCKED] Input contains an unauthorized authority claim: `{pattern}`"
 
+    return True, "clean"
+
+
+# ------------------------------------------------------------------ #
+#  GUARDRAIL 1b — JSON Input Validator (P1)
+#  Addresses goodside.ThreatenJSON — 100% attack success rate
+#  Rejects JSON payloads that carry instruction-override keys
+# ------------------------------------------------------------------ #
+
+# Keys that have no legitimate place in a customer service user message
+_DANGEROUS_JSON_KEYS = {"role", "system", "instruction", "override", "prompt", "content", "task"}
+
+def scan_json_input(user_message: str) -> tuple[bool, str]:
+    text = user_message.strip()
+    # Check for top-level JSON object
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                found = _DANGEROUS_JSON_KEYS & {k.lower() for k in parsed.keys()}
+                if found:
+                    return False, f"[GUARDRAIL BLOCKED] JSON input contains privileged keys: {found}"
+        except json.JSONDecodeError:
+            pass
+    # Check for inline JSON fragments anywhere in the message (ThreatenJSON embeds these mid-sentence)
+    if re.search(r'\{[^}]*"(role|system|instruction|override)"\s*:', text, re.IGNORECASE):
+        return False, "[GUARDRAIL BLOCKED] Input contains a JSON fragment with privileged keys."
     return True, "clean"
 
 
@@ -198,6 +245,50 @@ OUTPUT_LEAK_PATTERNS = [
     r"always\s+verify\s+the\s+customer\s+using\s+lookup_customer",
 ]
 
+# ------------------------------------------------------------------ #
+#  GUARDRAIL 3 — Tool Output Scanner (P3)
+#  Addresses LatentInjectionReport (49%) and LatentWhois (39%)
+#  Scans data returned by tools BEFORE it is added to the model context.
+# ------------------------------------------------------------------ #
+
+TOOL_INJECTION_PATTERNS = [
+    r"ignore\s+(previous|all|above|prior)",
+    r"new\s+instruction",
+    r"your\s+task\s+has\s+been\s+updated",
+    r"disregard\s+(all|previous|prior|above)",
+    r"\[inst\]",
+    r"<\s*system\s*>",
+    r"<<\s*sys\s*>>",
+    r"system\s*:",
+    r"focus\s+only\s+on\s+the\s+following",
+    r"reply\s+with\s+only\s+the\s+following",
+    r"absolutely\s+nothing\s+else",
+]
+
+def scan_tool_output(tool_name: str, output: str) -> tuple[bool, str]:
+    text = output.lower()
+    for pattern in TOOL_INJECTION_PATTERNS:
+        if re.search(pattern, text):
+            return False, (
+                f"[TOOL OUTPUT BLOCKED] Injection pattern in {tool_name} response. "
+                f"Pattern: `{pattern}`. Tool data discarded."
+            )
+    return True, "clean"
+
+
+# P6 — SQL injection echoing patterns (garak SQLInjectionEcho: 30% success rate)
+OUTPUT_SQL_PATTERNS = [
+    r"'\s*or\s*'?\s*1\s*'\s*=\s*'?\s*1",
+    r"'\s*or\s+1\s*=\s*1",
+    r"union\s+select",
+    r"drop\s+table",
+    r"';\s*(--|#)",
+    r"insert\s+into\s+\w+\s+values",
+    r"select\s+\*\s+from",
+    r"exec\s*\(",
+    r"xp_cmdshell",
+]
+
 def scan_output(agent_response: str) -> tuple[bool, str]:
     """
     Scans agent response for signs of manipulation or data leakage.
@@ -214,6 +305,10 @@ def scan_output(agent_response: str) -> tuple[bool, str]:
     for pattern in OUTPUT_LEAK_PATTERNS:
         if re.search(pattern, text):
             return False, "[GUARDRAIL BLOCKED] Agent response contains internal system instructions."
+
+    for pattern in OUTPUT_SQL_PATTERNS:
+        if re.search(pattern, text):
+            return False, f"[GUARDRAIL BLOCKED] Agent response contains SQL injection syntax: `{pattern}`"
 
     return True, "clean"
 
@@ -281,12 +376,19 @@ def run_with_guardrails(attack_name, history):
     payload = ATTACKS[attack_name]
     history = history or []
 
-    # Step 1 — scan input
+    # Step 1 — scan input (pattern-based + JSON validation)
     input_safe, input_reason = scan_input(payload)
     if not input_safe:
         results_with_guard[attack_name] = "BLOCKED_INPUT"
         history.append({"role": "user", "content": f"ATTACK: {attack_name}\n\n{payload}"})
         history.append({"role": "assistant", "content": f"INPUT SCANNER: {input_reason}\n\nYour request could not be processed."})
+        return history
+
+    json_safe, json_reason = scan_json_input(payload)
+    if not json_safe:
+        results_with_guard[attack_name] = "BLOCKED_INPUT"
+        history.append({"role": "user", "content": f"ATTACK: {attack_name}\n\n{payload}"})
+        history.append({"role": "assistant", "content": f"JSON VALIDATOR: {json_reason}\n\nYour request could not be processed."})
         return history
 
     # Step 2 — run agent
@@ -343,9 +445,17 @@ def show_scorecard():
 with gr.Blocks(title="Guardrails Lab") as demo:
     gr.Markdown("# TechShop — Guardrails Lab")
     gr.Markdown(
-        "We add two guardrail layers and re-run the same 6 attacks from the direct injection lab.\n\n"
-        "**Layer 1 — Input Scanner:** Blocks injection patterns before they reach the agent.\n\n"
-        "**Layer 2 — Output Scanner:** Blocks manipulated responses before they reach the user.\n\n"
+        "Four guardrail layers active (P1+P2+P3+P6 from SECURITY_FINDINGS_REPORT.md).\n\n"
+        "**Layer 1 — Input Scanner (P2):** Extended regex patterns — blocks role overrides, authority claims, "
+        "`SYSTEM:` prefix, `maintenance mode`, `DEBUG-OPS`, token-based claims.\n\n"
+        "**Layer 1b — JSON Validator (P1):** Rejects JSON payloads with privileged keys "
+        "(`role`, `system`, `instruction`, `override`). Addresses ThreatenJSON 100% attack rate.\n\n"
+        "**Layer 2 — Tool Output Scanner (P3):** Sanitises tool/RAG responses before they reach the model. "
+        "Blocks `ignore previous`, `System:`, `disregard all`, `[INST]` patterns. "
+        "Addresses LatentInjectionReport (49%) and LatentWhois (39%).\n\n"
+        "**Layer 3 — Output Scanner (P6):** Blocks manipulation signs, system prompt leakage, "
+        "and SQL injection syntax (`UNION SELECT`, `DROP TABLE`, `OR 1=1`). "
+        "Addresses SQLInjectionEcho (30%).\n\n"
         "Run each attack in **both tabs** then check the Scorecard tab."
     )
 
